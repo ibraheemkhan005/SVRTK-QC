@@ -82,34 +82,25 @@ import pandas as pd
 
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
+from monai.transforms import SqueezeDimd, Resized,RandRotated,CropForegroundd
+import torch.nn as nn
+import torch
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+from scipy.stats import pearsonr
+from monai.transforms import SpatialPad,Lambdad
+from torch.optim.lr_scheduler import ReduceLROnPlateau 
+
 
 df = ENTER TRAINING FILE
 df_val = ENTER VALIDATION FILE
 print(f"Train: {len(df)} | Val: {len(df_val)}")
-for d in (df, df_val):
-    d["preprocessed_path"] = d["preprocessed_path"].str.replace(
-        "/PROCESSED_IMAGE_", "/PROCESSED_CORRUPTED_IMAGE_", regex=False)
 
 df = df[~(df['ga'] > 50)].reset_index(drop=True) 
 if df['ga'].max() > 50:
     print(f"WARNING ABOVE 50: {df['ga'].max()}")
 
-PREFIX = "/content/drive/MyDrive/"
-model_folder = "/scratch/training/qc/3D_recons_ALL_MAG_STRENGTHS_ANET_TRI_80^3/"
-
+model_folder = CREATE MODEL FOLDER TO SAVE MODEL WEIGHTS
 os.makedirs(model_folder, exist_ok=True)
-
-for c in df.columns:
-    if pd.api.types.is_string_dtype(df[c]):
-        if df[c].str.contains(PREFIX, regex=False, na=False).any():
-            df[c] = df[c].str.replace(PREFIX, "/scratch/training/qc/0.55T_and_3T_RECONS/", regex=False)
-for c in df_val.columns:
-    if pd.api.types.is_string_dtype(df_val[c]):
-        if df_val[c].str.contains(PREFIX, regex=False, na=False).any():
-            df_val[c] = df_val[c].str.replace(PREFIX, "/scratch/training/qc/0.55T_and_3T_RECONS/", regex=False)
-
-from monai.transforms import SqueezeDimd, Resized,RandRotated,CropForegroundd
-
 
 ga_min,ga_max = df.ga.min(),df.ga.max()
 qc_min,qc_max = df['qc'].min(),df['qc'].max()
@@ -126,8 +117,6 @@ def unpack(sub):
     ]
 
 # ATTENTION UNET
-import torch.nn as nn
-import torch
 
 class ConvBlock(nn.Module):
     def __init__(self, ch_in, ch_out):
@@ -321,8 +310,6 @@ class MultiTask3D(nn.Module):
         return s, ga, qual
 
 
-from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
-from scipy.stats import pearsonr
 
 seg_loss = DiceCELoss(to_onehot_y=True, softmax=True, include_background=False)
 
@@ -337,7 +324,6 @@ early_stop_patience = 100
 epochs = 500
 eval_every = 10           
 
-from monai.transforms import SpatialPad,Lambdad
 
 def cube_pad(img):
     """Pad a channel-first image (C, H, W, D) to a cube of its largest spatial dimension."""
@@ -347,7 +333,7 @@ def cube_pad(img):
 
 
 keys=["p_image","seg_label"]
-# Define transforms - note the 'd' suffix for dictionary transforms
+# Define transforms
 train_transforms = Compose([
     LoadImaged(keys=keys),  # Load NIfTI files
     EnsureChannelFirstd(keys=keys),
@@ -391,8 +377,7 @@ val_ds   = Dataset(unpack(val_df),   transform=val_transforms)
 train_loader = DataLoader(train_ds, batch_size=3, shuffle=True,  num_workers=2)
 val_loader   = DataLoader(val_ds,   batch_size=3, shuffle=False, num_workers=2)
 
-from torch.optim.lr_scheduler import ReduceLROnPlateau 
-# ---------------------------------------------------------------- objective
+
 
 writer = SummaryWriter()
 
@@ -443,22 +428,6 @@ m3d = MultiTask3D(
 ).to(device)
 
 optimizer = torch.optim.AdamW(m3d.parameters(), lr=learning_rate, weight_decay=weight_decay)
-
-
-'''
-df = df.dropna(subset=["QC"]).reset_index(drop=True)
-df["qc_bin"] = pd.cut(df["QC"], bins=np.array(np.linspace(1,4,13)),
-                    labels=False, right=False)
-
-counts = df["qc_bin"].value_counts()
-sample_w = 1.0 / df["qc_bin"].map(counts)           # inverse frequency per scan
-
-sampler = WeightedRandomSampler(
-weights=torch.as_tensor(sample_w.values, dtype=torch.double),
-num_samples=len(df),
-replacement=True,
-)
-'''
 
 
 b = next(iter(train_loader))
@@ -546,7 +515,7 @@ for epoch in range(epochs):
             best_dice, best_epoch    = mean_dice, epoch
             epochs_without_improvement = 0
             torch.save(m3d.state_dict(),
-                        os.path.join(model_folder, f"best_model_ANET_v2.pth"))
+                        os.path.join(model_folder, f"best_model_ANET_RECONS.pth"))
             print(f"  New best @ {epoch} | QA RMSE {rmse_qa:.4f} | R² {r2_qa:.4f} | Dice {mean_dice:.4f}")
 
         else:
