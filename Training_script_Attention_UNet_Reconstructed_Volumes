@@ -1,0 +1,567 @@
+from __future__ import print_function
+import optuna
+from torch.utils.tensorboard import SummaryWriter
+
+import sys
+import os
+import shutil
+import tempfile
+import torch
+from tqdm import tqdm
+
+from collections import OrderedDict
+
+import matplotlib.pyplot as plt
+import numpy as np
+#from tqdm import tqdm
+import nibabel as nib
+
+from monai.losses import DiceCELoss
+from monai.inferers import sliding_window_inference
+from monai.transforms import (
+    AsDiscrete,
+    # AddChanneld,
+    Compose,
+    CropForegroundd,
+    RandSpatialCropd, 
+    EnsureChannelFirstd,
+    LoadImaged,
+    Orientationd,
+    RandFlipd,
+    RandCropByPosNegLabeld,
+    RandShiftIntensityd,
+    ScaleIntensityRanged,
+    ScaleIntensityd,
+    Spacingd,
+    RandRotate90d,
+    RandBiasFieldd,
+    RandAdjustContrastd,
+    RandGaussianNoised,
+    RandGaussianSmoothd,
+    RandGaussianSharpend,
+    RandHistogramShiftd,
+    RandAffined,
+    ToTensord,
+    Flip
+)
+
+
+from monai.config import print_config
+from monai.metrics import DiceMetric
+from monai.networks.nets import UNETR, UNet, AttentionUnet
+
+from monai.data import (
+    DataLoader,
+    CacheDataset,
+    load_decathlon_datalist,
+    decollate_batch,
+)
+
+
+from monai.metrics import DiceMetric, ConfusionMatrixMetric, compute_confusion_matrix_metric
+from monai.networks.nets import UNet, AttentionUnet
+from monai.data import (
+    DataLoader, Dataset,
+    CacheDataset, decollate_batch)
+
+import torch
+import warnings
+import torchvision
+
+warnings.filterwarnings("ignore")
+torch.cuda.empty_cache()
+
+import torch.multiprocessing
+torch.multiprocessing.set_sharing_strategy('file_system')
+
+import json
+import numpy as np
+from collections import Counter
+from torch.utils.data import WeightedRandomSampler
+import pandas as pd 
+
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
+
+df = ENTER TRAINING FILE
+df_val = ENTER VALIDATION FILE
+print(f"Train: {len(df)} | Val: {len(df_val)}")
+for d in (df, df_val):
+    d["preprocessed_path"] = d["preprocessed_path"].str.replace(
+        "/PROCESSED_IMAGE_", "/PROCESSED_CORRUPTED_IMAGE_", regex=False)
+
+df = df[~(df['ga'] > 50)].reset_index(drop=True) 
+if df['ga'].max() > 50:
+    print(f"WARNING ABOVE 50: {df['ga'].max()}")
+
+PREFIX = "/content/drive/MyDrive/"
+model_folder = "/scratch/training/qc/3D_recons_ALL_MAG_STRENGTHS_ANET_TRI_80^3/"
+
+os.makedirs(model_folder, exist_ok=True)
+
+for c in df.columns:
+    if pd.api.types.is_string_dtype(df[c]):
+        if df[c].str.contains(PREFIX, regex=False, na=False).any():
+            df[c] = df[c].str.replace(PREFIX, "/scratch/training/qc/0.55T_and_3T_RECONS/", regex=False)
+for c in df_val.columns:
+    if pd.api.types.is_string_dtype(df_val[c]):
+        if df_val[c].str.contains(PREFIX, regex=False, na=False).any():
+            df_val[c] = df_val[c].str.replace(PREFIX, "/scratch/training/qc/0.55T_and_3T_RECONS/", regex=False)
+
+from monai.transforms import SqueezeDimd, Resized,RandRotated,CropForegroundd
+
+
+ga_min,ga_max = df.ga.min(),df.ga.max()
+qc_min,qc_max = df['qc'].min(),df['qc'].max()
+
+def unpack(sub):
+    return [
+        {
+            "p_image": r["preprocessed_path"],
+            "seg_label": r["mask_pred_path"],
+            "ga_label": np.float32((r["ga"] - ga_min) / (ga_max - ga_min)),
+            "qa_label": np.float32((r["qc"] - qc_min) / (qc_max - qc_min)),
+        }
+        for r in sub.to_dict("records")
+    ]
+
+# ATTENTION UNET
+import torch.nn as nn
+import torch
+
+class ConvBlock(nn.Module):
+    def __init__(self, ch_in, ch_out):
+        super().__init__()
+        self.conv = nn.Sequential(
+                                  nn.Conv3d(ch_in, ch_out,
+                                            kernel_size=3, stride=1,
+                                            padding=1, bias=True),
+                                  nn.BatchNorm3d(ch_out),
+                                  nn.ReLU(inplace=True),
+                                  nn.Conv3d(ch_out, ch_out,
+                                            kernel_size=3, stride=1,
+                                            padding=1, bias=True),
+                                  nn.BatchNorm3d(ch_out),
+                                  nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        x = self.conv(x)
+        return x
+
+class UpConvBlock(nn.Module):
+    def __init__(self, ch_in, ch_out):
+        super().__init__()
+        self.up = nn.Sequential(
+                                nn.Upsample(scale_factor=2),
+                                nn.Conv3d(ch_in, ch_out,
+                                         kernel_size=3,stride=1,
+                                         padding=1, bias=True),
+                                nn.BatchNorm3d(ch_out),
+                                nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        x = x = self.up(x)
+        return x
+class AttentionBlock(nn.Module):
+    def __init__(self, f_g, f_l, f_int):
+        super().__init__()
+
+        self.w_g = nn.Sequential(
+                                nn.Conv3d(f_g, f_int,
+                                         kernel_size=1, stride=1,
+                                         padding=0, bias=True),
+                                nn.BatchNorm3d(f_int)
+        )
+
+        self.w_x = nn.Sequential(
+                                nn.Conv3d(f_l, f_int,
+                                         kernel_size=1, stride=1,
+                                         padding=0, bias=True),
+                                nn.BatchNorm3d(f_int)
+        )
+
+        self.psi = nn.Sequential(
+                                nn.Conv3d(f_int, 1,
+                                         kernel_size=1, stride=1,
+                                         padding=0,  bias=True),
+                                nn.BatchNorm3d(1),
+                                nn.Sigmoid(),
+        )
+
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, g, x):
+        g1 = self.w_g(g)
+        x1 = self.w_x(x)
+        psi = self.relu(g1+x1)
+        psi = self.psi(psi)
+
+        return psi*x
+
+class AttentionUNet(nn.Module):
+    def __init__(self, in_channel=3, out_channel=1):
+        super().__init__()
+
+        self.maxpool = nn.MaxPool3d(kernel_size=2, stride=2)
+
+        self.conv1 = ConvBlock(ch_in=in_channel, ch_out=64)
+        self.conv2 = ConvBlock(ch_in=64, ch_out=128)
+        self.conv3 = ConvBlock(ch_in=128, ch_out=256)
+        self.conv4 = ConvBlock(ch_in=256, ch_out=512)
+        #self.conv5 = ConvBlock(ch_in=512, ch_out=1024)
+
+        #self.up5 = UpConvBlock(ch_in=1024, ch_out=512)
+        #self.att5 = AttentionBlock(f_g=512, f_l=512, f_int=256)
+        #self.upconv5 = ConvBlock(ch_in=1024, ch_out=512)
+
+        self.up4 = UpConvBlock(ch_in=512, ch_out=256)
+        self.att4 = AttentionBlock(f_g=256, f_l=256, f_int=128)
+        self.upconv4 = ConvBlock(ch_in=512, ch_out=256)
+
+        self.up3 = UpConvBlock(ch_in=256, ch_out=128)
+        self.att3 = AttentionBlock(f_g=128, f_l=128, f_int=64)
+        self.upconv3 = ConvBlock(ch_in=256, ch_out=128)
+
+        self.up2 = UpConvBlock(ch_in=128, ch_out=64)
+        self.att2 = AttentionBlock(f_g=64, f_l=64, f_int=32)
+        self.upconv2 = ConvBlock(ch_in=128, ch_out=64)
+
+        self.conv_1x1 = nn.Conv3d(64, out_channel,
+                                  kernel_size=1, stride=1, padding=0)
+    def forward(self, x):
+        # encoder
+        x1 = self.conv1(x)
+
+        x2 = self.maxpool(x1)
+        x2 = self.conv2(x2)
+
+        x3 = self.maxpool(x2)
+        x3 = self.conv3(x3)
+
+        x4 = self.maxpool(x3)
+        x4 = self.conv4(x4)
+
+        #x5 = self.maxpool(x4)
+        #x5 = self.conv5(x5)
+
+        # decoder + concat
+        #d5 = self.up5(x5)
+        #x4 = self.att5(g=d5, x=x4)
+        #d5 = torch.concat((x4, d5), dim=1)
+        #d5 = self.upconv5(d5)
+
+        d4 = self.up4(x4)
+        x3 = self.att4(g=d4, x=x3)
+        d4 = torch.concat((x3, d4), dim=1)
+        d4 = self.upconv4(d4)
+
+        d3 = self.up3(d4)
+        x2 = self.att3(g=d3, x=x2)
+        d3 = torch.concat((x2, d3), dim=1)
+        d3 = self.upconv3(d3)
+
+        d2 = self.up2(d3)
+        x1 = self.att2(g=d2, x=x1)
+        d2 = torch.concat((x1, d2), dim=1)
+        d2 = self.upconv2(d2)
+
+        d1 = self.conv_1x1(d2)
+
+        return d1, x4 # x5 is bottleneck
+import torch, torch.nn as nn
+ # swap for EfficientNetBN / SEResNet / ViT / Swin
+# Backbone (3D). We'll strip its classifier and add two heads.
+
+
+class MultiTask3D(nn.Module):
+    def __init__(self, backbone, feat_dim,
+                 no_ga_hidden = 128 ,no_qa_hidden = 128 ,dropout = 0.2):
+        super().__init__()
+        self.backbone = backbone
+        self.pool = nn.AdaptiveAvgPool3d(1)
+        self.flatten = nn.Flatten()
+
+        # GA regression head
+        self.ga_head = nn.Sequential(
+            nn.Linear(feat_dim, no_ga_hidden),
+            nn.LayerNorm(no_ga_hidden),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(no_ga_hidden, 1)  # gestational age (weeks)
+        )
+        self.qual_head = nn.Sequential(
+                nn.Linear(feat_dim, no_qa_hidden), nn.LayerNorm(no_qa_hidden),
+                nn.ReLU(inplace=True),
+                nn.Dropout(dropout),
+                nn.Linear(no_qa_hidden, 1)  # quality score (e.g., 0–1)
+            )
+        self._init_weights()
+
+    def _init_weights(self, ga_bias_init=None):
+        for head in (self.ga_head, self.qual_head):
+            for m in head.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.kaiming_normal_(m.weight, mode='fan_in',
+                                            nonlinearity='relu')
+                    nn.init.zeros_(m.bias)
+            # output layer: start at the constant predictor
+            out = head[-1]
+            nn.init.zeros_(out.weight)
+        if ga_bias_init is not None:
+            nn.init.constant_(self.ga_head[-1].bias, ga_bias_init)
+
+
+    def forward(self, x):
+        s, b = self.backbone(x)
+        z = self.flatten(self.pool(b))     # pool = nn.AdaptiveAvgPool3d(1)
+        ga   = self.ga_head(z).squeeze(-1)
+        qual = self.qual_head(z).squeeze(-1)
+        return s, ga, qual
+
+
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+from scipy.stats import pearsonr
+
+seg_loss = DiceCELoss(to_onehot_y=True, softmax=True, include_background=False)
+
+N_CLASSES = 2
+# FIX: Dice metric + post-transforms, built once (metric is stateful)
+dice_metric = DiceMetric(include_background=False, reduction="mean")
+post_pred   = Compose([AsDiscrete(argmax=True, to_onehot=N_CLASSES)])
+post_label  = Compose([AsDiscrete(to_onehot=N_CLASSES)])
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+early_stop_patience = 100
+epochs = 500
+eval_every = 10           
+
+from monai.transforms import SpatialPad,Lambdad
+
+def cube_pad(img):
+    """Pad a channel-first image (C, H, W, D) to a cube of its largest spatial dimension."""
+    max_dim = max(img.shape[1:])                     # skip the channel dimension
+    padder = SpatialPad(spatial_size=(max_dim,) * 3, method="symmetric", mode="constant")
+    return padder(img)
+
+
+keys=["p_image","seg_label"]
+# Define transforms - note the 'd' suffix for dictionary transforms
+train_transforms = Compose([
+    LoadImaged(keys=keys),  # Load NIfTI files
+    EnsureChannelFirstd(keys=keys),
+
+    CropForegroundd(keys=["p_image", "seg_label"],source_key="seg_label",select_fn=lambda x: x > 0,margin=10),
+
+    Lambdad(keys=keys, func=cube_pad),  # Pad to cube
+    Resized(keys=keys, spatial_size=(80,80,80),
+            mode=[ "trilinear", "nearest"]),
+    RandRotated(
+        keys=keys,
+        range_x=(-3, 3),
+        range_y=(-3, 3),
+        range_z=(-3, 3),
+        prob=0.5,
+        mode=["trilinear", "nearest"]
+    ),
+
+    RandFlipd(keys=keys, prob=0.1, spatial_axis=0),
+    RandFlipd(keys=keys, prob=0.1, spatial_axis=1),
+    #RandFlipd(keys=keys, prob=0.1, spatial_axis=2),
+    ScaleIntensityd(keys=["p_image"], minv=0.0, maxv=1.0), # scale intensity,
+])
+
+val_transforms = Compose([
+    LoadImaged(keys=keys),
+    EnsureChannelFirstd(keys=keys),
+    CropForegroundd(keys=keys, source_key="seg_label",
+                    select_fn=lambda x: x > 0, margin=10),
+    Lambdad(keys=keys, func=cube_pad),
+    Resized(keys=keys, spatial_size=(80, 80, 80), mode=["trilinear", "nearest"]),
+    ScaleIntensityd(keys=["p_image"], minv=0.0, maxv=1.0),
+])
+
+train_df = df
+val_df   = df_val
+
+train_ds = Dataset(unpack(train_df), transform=train_transforms)
+val_ds   = Dataset(unpack(val_df),   transform=val_transforms)
+
+train_loader = DataLoader(train_ds, batch_size=3, shuffle=True,  num_workers=2)
+val_loader   = DataLoader(val_ds,   batch_size=3, shuffle=False, num_workers=2)
+
+from torch.optim.lr_scheduler import ReduceLROnPlateau 
+# ---------------------------------------------------------------- objective
+
+writer = SummaryWriter()
+
+no_hidden    = 64
+dropout      = 0.3
+weight_decay = 1e-4
+loss_fn_name = 'smooth_l1'
+delta = 0.9
+learning_rate = 1e-4
+
+oth_weight = 0.25
+ga_weight = oth_weight/2
+seg_weight = oth_weight/2
+qa_weight  = 1.0 - (oth_weight)
+
+
+def get_loss_function(loss_fn_name, delta):
+    if loss_fn_name == 'huber':
+        return nn.HuberLoss(delta=delta)
+    elif loss_fn_name == 'smooth_l1':
+        return nn.SmoothL1Loss(beta=delta)
+    elif loss_fn_name == 'mse':
+        return nn.MSELoss()
+    else:
+        raise ValueError(f"Unsupported loss function: {loss_fn_name}")
+    
+loss_fun = get_loss_function(loss_fn_name,delta).to(device)
+
+# FIX: was AttentionUNet() -> in_channel=3 default on 1-channel MRI,
+# and 1 output channel is incompatible with softmax=True.
+
+
+best_rmse_qa = float('inf')
+best_r2_qa, best_dice, best_epoch = -float('inf'), 0.0, 0
+model_saved = False
+epochs_without_improvement = 0
+
+
+backbone = AttentionUNet(in_channel=1, out_channel=2)
+
+
+m3d = MultiTask3D(
+    backbone=backbone,
+    feat_dim=512, # 4 layer net 
+    no_ga_hidden=no_hidden,
+    no_qa_hidden=no_hidden,
+    dropout=dropout,
+).to(device)
+
+optimizer = torch.optim.AdamW(m3d.parameters(), lr=learning_rate, weight_decay=weight_decay)
+
+
+'''
+df = df.dropna(subset=["QC"]).reset_index(drop=True)
+df["qc_bin"] = pd.cut(df["QC"], bins=np.array(np.linspace(1,4,13)),
+                    labels=False, right=False)
+
+counts = df["qc_bin"].value_counts()
+sample_w = 1.0 / df["qc_bin"].map(counts)           # inverse frequency per scan
+
+sampler = WeightedRandomSampler(
+weights=torch.as_tensor(sample_w.values, dtype=torch.double),
+num_samples=len(df),
+replacement=True,
+)
+'''
+
+
+b = next(iter(train_loader))
+scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=1)
+for epoch in range(epochs):
+    epoch_train_loss = 0.0
+
+    for batch in train_loader:
+        
+        m3d.train()
+        data = batch["p_image"].to(device)              # FIX: key was "raw_label"
+        # FIX: no unsqueeze — model returns (B,), targets must match
+        ga_label   = batch["ga_label"].float().to(device)
+        qual_label = batch["qa_label"].float().to(device)
+        gt_lab     = batch["seg_label"].long().to(device) # (B,1,H,W) ints for to_onehot_y
+
+        optimizer.zero_grad()
+        seg_logits, ga_pred, qual_pred = m3d(data)
+
+        loss = (ga_weight  * loss_fun(ga_pred, ga_label)
+                + qa_weight  * loss_fun(qual_pred, qual_label)
+                + seg_weight * seg_loss(seg_logits, gt_lab))
+
+        loss.backward()
+        nn.utils.clip_grad_norm_(m3d.parameters(), 50)
+        optimizer.step()
+
+        epoch_train_loss += loss.item()
+
+    if epoch % eval_every:
+        continue
+    else:
+
+        # ------------------------------------------------------ validation
+        m3d.eval()
+        epoch_val_loss = 0.0
+        all_ga_p, all_ga_l, all_qa_p, all_qa_l = [], [], [], []
+        dice_metric.reset()
+
+        with torch.no_grad():
+            for batch in val_loader:
+                val_data   = batch["p_image"].to(device)     # FIX: key matches train
+                val_ga_l   = batch["ga_label"].float().to(device)
+                val_qa_l   = batch["qa_label"].float().to(device)
+                val_gt     = batch["seg_label"].long().to(device)
+
+                # FIX: model returns three values, not two
+                val_seg_logits, val_ga_p, val_qa_p = m3d(val_data)
+
+                # FIX: seg term used stale training tensors
+                val_err = (ga_weight  * loss_fun(val_ga_p, val_ga_l)
+                            + qa_weight  * loss_fun(val_qa_p, val_qa_l)
+                            + seg_weight * seg_loss(val_seg_logits, val_gt))
+                epoch_val_loss += val_err.item()
+
+                dice_metric(
+                    y_pred=[post_pred(i)  for i in decollate_batch(val_seg_logits)],
+                    y     =[post_label(i) for i in decollate_batch(val_gt)],
+                )
+
+                all_ga_p.append(val_ga_p.cpu()); all_ga_l.append(val_ga_l.cpu())
+                all_qa_p.append(val_qa_p.cpu()); all_qa_l.append(val_qa_l.cpu())
+            
+
+        mean_dice = dice_metric.aggregate().item()
+        dice_metric.reset()
+
+        avg_train_loss = epoch_train_loss / len(train_loader)
+        avg_val_loss   = epoch_val_loss   / len(val_loader)
+        
+
+        ga_p = torch.cat(all_ga_p).numpy() * (ga_max - ga_min) + ga_min
+        ga_l = torch.cat(all_ga_l).numpy() * (ga_max - ga_min) + ga_min
+        qa_p = torch.cat(all_qa_p).numpy() * (qc_max - qc_min) + qc_min
+        qa_l = torch.cat(all_qa_l).numpy() * (qc_max - qc_min) + qc_min
+
+        rmse_ga = np.sqrt(np.square(ga_l - ga_p).mean())
+        rmse_qa = np.sqrt(np.square(qa_l - qa_p).mean())
+        r2_ga   = r2_score(ga_l, ga_p)
+        r2_qa   = r2_score(qa_l, qa_p)
+        scheduler.step(rmse_qa)
+
+        if rmse_qa < best_rmse_qa:
+            best_rmse_qa, best_r2_qa = rmse_qa, r2_qa
+            best_dice, best_epoch    = mean_dice, epoch
+            epochs_without_improvement = 0
+            torch.save(m3d.state_dict(),
+                        os.path.join(model_folder, f"best_model_ANET_v2.pth"))
+            print(f"  New best @ {epoch} | QA RMSE {rmse_qa:.4f} | R² {r2_qa:.4f} | Dice {mean_dice:.4f}")
+
+        else:
+            epochs_without_improvement += eval_every
+
+        for k, v in [("train_loss", avg_train_loss), ("val_loss", avg_val_loss),
+                        ("rmse_qa", rmse_qa), ("rmse_ga", rmse_ga),
+                        ("r2_qa", r2_qa), ("r2_ga", r2_ga), ("val_dice", mean_dice)]:
+            writer.add_scalar(k, v, epoch + 1)
+
+        print(f"Epoch {epoch} | Dice {mean_dice:.4f} | GA RMSE {rmse_ga:.4f} | "
+                f"QA RMSE {rmse_qa:.4f} | R² {r2_qa:.4f} | "
+                f"stop {epochs_without_improvement}/{early_stop_patience}")
+
+        if epochs_without_improvement >= early_stop_patience:
+            print(f"  Early stopping at epoch {epoch}")
+            break
+writer.close()
